@@ -1,173 +1,192 @@
-#ifndef STM32F10X_MD
-#define STM32F10X_MD
-#endif
+#include <stdbool.h>
 #include <stdint.h>
 #include <stm32f10x.h>
 
-volatile uint8_t current_digit = 0;
+#define LINE_CAPACITY 64U
 
-// задержка дл€ сброса диспле€
-void delay_us(uint32_t us) {
-    __asm volatile (
-        "push {r0}\r\n"
-        "mov R0, %0\r\n"
-        "_loop:\r\n"
-        "cmp R0, #0\r\n"
-        "beq _exit\r\n"
-        "sub R0, R0, #1\r\n"
-        "nop\r\n"
-        "b _loop\r\n"
-        "_exit:\r\n"
-        "pop {r0}\r\n"
-        :: "r" (9 * us)
-        : "cc"
-    );
+// инициализаци€ USART1 на 1200 бод (PA9 = TX, PA10 = RX)
+void UART_Init(void) {
+    RCC->APB2ENR |= RCC_APB2ENR_USART1EN | RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN;
+
+    // PA9 (TX) -> Alt function push-pull, 10 ћ√ц
+    GPIOA->CRH &= ~(GPIO_CRH_CNF9 | GPIO_CRH_MODE9);
+    GPIOA->CRH |= GPIO_CRH_CNF9_1 | GPIO_CRH_MODE9_0;
+
+    // PA10 (RX) -> Input pull-up
+    GPIOA->CRH &= ~(GPIO_CRH_CNF10 | GPIO_CRH_MODE10);
+    GPIOA->CRH |= GPIO_CRH_CNF10_1;
+    GPIOA->ODR |= GPIO_ODR_ODR10;
+
+    // 72 000 000 / (16 * 1200) = 3750.0 (без погрешности)
+    USART1->BRR = (3750 << 4);
+
+    USART1->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE;
 }
 
-// инициализаци€ SPI1 и пинов дл€ SSD1306
-void SPI1_Init(void) {
-    RCC->APB2ENR |= RCC_APB2ENR_AFIOEN | RCC_APB2ENR_IOPAEN | RCC_APB2ENR_SPI1EN;
-
-    GPIOA->CRL &= ~(GPIO_CRL_CNF1 | GPIO_CRL_MODE1);
-    GPIOA->CRL |= GPIO_CRL_MODE1_0;
-
-    GPIOA->CRL &= ~(GPIO_CRL_CNF2 | GPIO_CRL_MODE2);
-    GPIOA->CRL |= GPIO_CRL_MODE2_0;
-
-    GPIOA->CRL &= ~(GPIO_CRL_CNF4 | GPIO_CRL_MODE4);
-    GPIOA->CRL |= GPIO_CRL_MODE4_0;
-
-    GPIOA->CRL &= ~(GPIO_CRL_CNF5 | GPIO_CRL_MODE5);
-    GPIOA->CRL |= GPIO_CRL_CNF5_1 | GPIO_CRL_MODE5;
-
-    GPIOA->CRL &= ~(GPIO_CRL_CNF7 | GPIO_CRL_MODE7);
-    GPIOA->CRL |= GPIO_CRL_CNF7_1 | GPIO_CRL_MODE7;
-
-    GPIOA->ODR |= GPIO_ODR_ODR4 | GPIO_ODR_ODR2;
-
-    SPI1->CR1 = SPI_CR1_CPOL | SPI_CR1_CPHA |
-                SPI_CR1_MSTR | SPI_CR1_BR |
-                SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_SPE;
+void UART_Write(uint8_t data) {
+    while ((USART1->SR & USART_SR_TXE) == 0);
+    USART1->DR = data;
 }
 
-void SPI1_Write(uint8_t data) {
-    while (!(SPI1->SR & SPI_SR_TXE));
-    SPI1->DR = data;
-    while (SPI1->SR & SPI_SR_BSY);
+uint8_t UART_Read(void) {
+    // ждЄм готовности данных или сброса переполнени€
+    while ((USART1->SR & (USART_SR_RXNE | USART_SR_ORE)) == 0);
+    return (uint8_t)USART1->DR;
 }
 
-void display_cmd(uint8_t cmd) {
-    GPIOA->ODR &= ~GPIO_ODR_ODR4;
-    GPIOA->ODR &= ~GPIO_ODR_ODR1;
-    SPI1_Write(cmd);
-    GPIOA->ODR |= GPIO_ODR_ODR4;
+static void write_text(const char *text) {
+    while (*text != '\0') {
+        UART_Write((uint8_t)*text++);
+    }
 }
 
-void display_data(uint8_t data) {
-    GPIOA->ODR &= ~GPIO_ODR_ODR4;
-    GPIOA->ODR |= GPIO_ODR_ODR1;
-    SPI1_Write(data);
-    GPIOA->ODR |= GPIO_ODR_ODR4;
+static void write_int(int32_t value) {
+    char digits[12];
+    unsigned count = 0;
+    uint32_t uval;
+
+    if (value < 0) {
+        UART_Write('-');
+        // безопасный перевод INT32_MIN в беззнаковый тип
+        uval = (uint32_t)(-(value + 1)) + 1U;
+    } else {
+        uval = (uint32_t)value;
+    }
+
+    do {
+        digits[count++] = (char)('0' + (uval % 10U));
+        uval /= 10U;
+    } while (uval != 0U);
+
+    while (count != 0U) {
+        UART_Write((uint8_t)digits[--count]);
+    }
 }
 
-void SSD1306_Init(void) {
-    GPIOA->ODR &= ~GPIO_ODR_ODR2;
-    delay_us(10000);
-    GPIOA->ODR |= GPIO_ODR_ODR2;
-    delay_us(10000);
-
-    display_cmd(0xAE);
-    display_cmd(0x20);
-    display_cmd(0x02);
-    display_cmd(0x8D);
-    display_cmd(0x14);
-    display_cmd(0xAF);
+static const char *skip_spaces(const char *text) {
+    while (*text == ' ' || *text == '\t') {
+        ++text;
+    }
+    return text;
 }
 
-void SSD1306_Clear(void) {
-    for (uint8_t p = 0; p < 8; p++) {
-        display_cmd(0xB0 | p);
-        display_cmd(0x10);
-        display_cmd(0x00);
-        for (uint8_t col = 0; col < 128; col++) {
-            display_data(0x00);
+static bool is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool read_number(const char **cursor, int32_t *value) {
+    const char *p = skip_spaces(*cursor);
+    bool negative = (*p == '-');
+    if (*p == '+' || *p == '-') {
+        ++p;
+    }
+
+    if (!is_digit(*p)) {
+        return false;
+    }
+
+    int32_t num = 0;
+    while (is_digit(*p)) {
+        num = num * 10 + (*p++ - '0');
+    }
+
+    *value = negative ? -num : num;
+    *cursor = skip_spaces(p);
+    return true;
+}
+
+static void calculate(const char *expression) {
+    int32_t left = 0, right = 0;
+    if (!read_number(&expression, &left) || *expression == '\0') {
+        write_text("Error: expected A + B, A - B, A * B or A / B\r\n");
+        return;
+    }
+
+    char operation = *expression++;
+    if (!read_number(&expression, &right) || *expression != '\0') {
+        write_text("Error: expected A + B, A - B, A * B or A / B\r\n");
+        return;
+    }
+
+    int32_t result = 0;
+    switch (operation) {
+    case '+':
+        result = left + right;
+        break;
+    case '-':
+        result = left - right;
+        break;
+    case '*':
+        result = left * right;
+        break;
+    case '/':
+        if (right == 0) {
+            write_text("Error: division by zero\r\n");
+            return;
         }
+        result = left / right;
+        break;
+    default:
+        write_text("Error: use +, -, * or /\r\n");
+        return;
     }
-}
 
-const uint8_t digits_font[10][5] = {
-    {0x3E, 0x51, 0x49, 0x45, 0x3E}, // 0
-    {0x00, 0x42, 0x7F, 0x40, 0x00}, // 1
-    {0x42, 0x61, 0x51, 0x49, 0x46}, // 2
-    {0x21, 0x41, 0x45, 0x4B, 0x31}, // 3
-    {0x18, 0x14, 0x12, 0x7F, 0x10}, // 4
-    {0x27, 0x45, 0x45, 0x45, 0x39}, // 5
-    {0x3C, 0x4A, 0x49, 0x49, 0x30}, // 6
-    {0x01, 0x71, 0x09, 0x05, 0x03}, // 7
-    {0x36, 0x49, 0x49, 0x49, 0x36}, // 8
-    {0x06, 0x49, 0x49, 0x29, 0x1E}  // 9
-};
-
-void DrawDigit(uint8_t num) {
-    if (num > 9) num = 0;
-
-    for (uint8_t page_offset = 0; page_offset < 4; page_offset++) {
-        display_cmd(0xB0 | (2 + page_offset));
-        display_cmd(0x10 | 0x03);
-        display_cmd(0x00 | 0x06);
-
-        for (uint8_t col = 0; col < 5; col++) {
-            uint8_t src_byte = digits_font[num][col];
-            uint8_t out_byte = 0;
-
-            uint8_t bit0 = (src_byte >> (page_offset * 2)) & 0x01;
-            uint8_t bit1 = (src_byte >> (page_offset * 2 + 1)) & 0x01;
-
-            if (bit0) out_byte |= 0x0F;
-            if (bit1) out_byte |= 0xF0;
-
-            for (uint8_t rep = 0; rep < 4; rep++) {
-                display_data(out_byte);
-            }
-        }
-    }
-}
-
-// таймер TIM2 на период 1 секунда
-void TIM2_Init(void) {
-    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
-    RCC->APB1RSTR |= RCC_APB1RSTR_TIM2RST;
-    RCC->APB1RSTR &= ~RCC_APB1RSTR_TIM2RST;
-
-    TIM2->PSC = 7199;
-    TIM2->ARR = 9999;  // период переполнени€ ~1 секунда в симул€торе
-
-    TIM2->DIER |= TIM_DIER_UIE;
-    NVIC_ClearPendingIRQ(TIM2_IRQn);
-    NVIC_EnableIRQ(TIM2_IRQn);
-
-    TIM2->CR1 |= TIM_CR1_CEN;
-}
-
-void TIM2_IRQHandler(void) {
-    if (TIM2->SR & TIM_SR_UIF) {
-        TIM2->SR &= ~TIM_SR_UIF;
-
-        current_digit = (current_digit + 1) % 10;
-        DrawDigit(current_digit);
-    }
+    write_text("= ");
+    write_int(result);
+    write_text("\r\n");
 }
 
 int __attribute__((noreturn)) main(void) {
-    SPI1_Init();
-    SSD1306_Init();
-    SSD1306_Clear();
+    char line[LINE_CAPACITY];
+    unsigned length = 0;
+    bool too_long = false;
+    bool previous_cr = false;
 
-    current_digit = 0;
-    DrawDigit(current_digit);
-    TIM2_Init();
+    UART_Init();
 
-    while (1) {
-        __asm volatile ("nop");
+    // небольша€ пауза и очистка приЄмника от стартового мусора
+    for (volatile uint32_t i = 0; i < 100000; i++) {
+        if (USART1->SR & (USART_SR_RXNE | USART_SR_ORE)) {
+            (void)USART1->DR;
+        }
+    }
+
+    write_text("UART calculator ready\r\n> ");
+
+    for (;;) {
+        uint8_t data = UART_Read();
+
+        // игнорируем \n сразу после \r (дл€ режима Both NL & CR)
+        if (data == '\n' && previous_cr) {
+            previous_cr = false;
+            continue;
+        }
+        previous_cr = (data == '\r');
+
+        if (data == '\r' || data == '\n') {
+            line[length] = '\0';
+            if (too_long) {
+                write_text("\r\nError: line is too long\r\n");
+            } else if (*skip_spaces(line) != '\0') {
+                write_text(line);
+                write_text("\r\n");
+                calculate(line);
+            } else {
+                write_text("\r\n");
+            }
+            length = 0;
+            too_long = false;
+            write_text("> ");
+        } else if (!too_long && (data == 8U || data == 127U)) {
+            if (length != 0U) {
+                --length;
+            }
+        } else if (!too_long && ((data >= ' ' && data <= '~') || data == '\t')) {
+            if (length == sizeof(line) - 1U) {
+                too_long = true;
+            } else {
+                line[length++] = (data == '\t') ? ' ' : (char)data;
+            }
+        }
     }
 }
